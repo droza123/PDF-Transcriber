@@ -14,6 +14,7 @@ const {
   stripPlaceholderEndnoteDefs, detectEndnoteNumbering, fillEndnoteGaps,
   reconcilePerChapterEndnotes, mergeEndnoteContinuations, extractEndnotePages,
   stripPrintedNotesSection, applyEndnoteFormatting, SECTION_BREAK_MARKER,
+  disambiguateRepeatedFootnoteLabels, describeRepeatedLabels, stripRepeatSuffix,
 } = require('./endnotes.cjs');
 const { HEADING_LEVEL_META_RE, matchHeadingAt, normalizeExtendedHeadingSyntax } = require('./headings.cjs');
 
@@ -93,6 +94,13 @@ async function convertMarkdownToDocxLogos(markdown) {
     } else if (gap.synthRefs || gap.stubDefs) {
       console.log(`[docx-logos] Footnote gap-fill: ${gap.synthRefs} reference(s) recovered, ${gap.stubDefs} missing-note stub(s) inserted`);
     }
+    // OCR'd books often restart footnote labels, so one label can be defined several
+    // times. Give each repeat definition a unique id and bind every reference to the
+    // next definition of its label — otherwise definitions keyed by label collapse to
+    // the last one, and the remaining references become plain superscript text.
+    const rep = disambiguateRepeatedFootnoteLabels(body);
+    body = rep.body;
+    if (rep.repeatedLabels.length) console.warn(`[docx-logos] WARNING: ${describeRepeatedLabels(rep)}`);
   }
   const NoteRefRun = isEndnote ? EndnoteReferenceRun : FootnoteReferenceRun;
 
@@ -553,7 +561,7 @@ function makeRuns(text, fnKeyToIndex, docx, usedFootnoteIds, NoteRefRun) {
       runs.push(new NoteRun(fnIdx));
       usedFootnoteIds.add(fnIdx);
     } else {
-      runs.push(new TextRun({ text: match[1], superScript: true, color: '2563EB', size: 18, font: 'Times New Roman' }));
+      runs.push(new TextRun({ text: stripRepeatSuffix(match[1]), superScript: true, color: '2563EB', size: 18, font: 'Times New Roman' }));
     }
     lastIdx = fnRegex.lastIndex;
   }

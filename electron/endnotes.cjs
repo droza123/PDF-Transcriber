@@ -337,6 +337,108 @@ function reconcilePerChapterEndnotes(body) {
   return { body: out.join('\n'), matched, unmatchedRefs, repeatRefs, defGroups: defGroups.length, refGroups: groupStartLine.length };
 }
 
+/** Suffix the exporters append to the internal id of a repeated footnote label
+ *  (`1_11` → `1_11__r2`). Word-character only so every `[^\w+]` regex still
+ *  matches it; `stripRepeatSuffix` removes it wherever a label is shown. */
+const REPEAT_SUFFIX = '__r';
+const REPEAT_SUFFIX_RE = /__r\d+$/;
+const stripRepeatSuffix = (label) => String(label).replace(REPEAT_SUFFIX_RE, '');
+
+/**
+ * Give every footnote definition a unique label when the same label is defined more
+ * than once, and bind each reference to the right one.
+ *
+ * OCR'd books often restart footnote labels, so one Markdown file can define e.g.
+ * `[^1_11]:` several times. The exporters key definitions by label, so without this
+ * pass only the LAST definition survived, the first reference received that (wrong)
+ * note, and every later reference fell back to plain superscript text.
+ *
+ * Footnote definitions follow their references (end of page / section / batch), so we
+ * walk the body in document order and bind each reference to the NEXT definition of
+ * its label; a reference after the label's last definition binds to that last one.
+ * The first definition of a label keeps its label; the k-th becomes `label__rK`.
+ * Labels defined only once are untouched. Fenced code blocks are skipped for
+ * references (they render verbatim and never become notes).
+ *
+ * Returns { body, repeatedLabels: [label, ...], renamedDefs, reboundRefs }.
+ */
+function disambiguateRepeatedFootnoteLabels(body) {
+  const lines = body.split('\n');
+  const defLineRe = /^\[\^(\w+)\]:/;
+  const refRe = /\[\^(\w+)\]/g;
+
+  // Definitions per label, in document order (line indices).
+  const defsByLabel = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(defLineRe);
+    if (!m) continue;
+    if (!defsByLabel.has(m[1])) defsByLabel.set(m[1], []);
+    defsByLabel.get(m[1]).push(i);
+  }
+  const repeatedLabels = [...defsByLabel.keys()].filter(l => defsByLabel.get(l).length > 1);
+  if (repeatedLabels.length === 0) {
+    return { body, repeatedLabels, renamedDefs: 0, reboundRefs: 0 };
+  }
+
+  // Unique id for each definition of a repeated label: lineIdx -> id.
+  const taken = new Set(defsByLabel.keys());
+  const defIdAtLine = new Map();
+  for (const label of repeatedLabels) {
+    defsByLabel.get(label).forEach((lineIdx, k) => {
+      if (k === 0) { defIdAtLine.set(lineIdx, label); return; }
+      let n = k + 1;
+      let id = `${label}${REPEAT_SUFFIX}${n}`;
+      while (taken.has(id)) id = `${label}${REPEAT_SUFFIX}${++n}`;
+      taken.add(id);
+      defIdAtLine.set(lineIdx, id);
+    });
+  }
+
+  // Id a reference on line `lineIdx` binds to: the label's next definition at or
+  // after that line, else its last definition.
+  const bindRef = (label, lineIdx) => {
+    const defLines = defsByLabel.get(label);
+    const next = defLines.find(d => d >= lineIdx);
+    return defIdAtLine.get(next !== undefined ? next : defLines[defLines.length - 1]);
+  };
+
+  const repeated = new Set(repeatedLabels);
+  let renamedDefs = 0;
+  let reboundRefs = 0;
+  let inCode = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) { inCode = !inCode; continue; }
+
+    const dm = line.match(defLineRe);
+    if (dm && repeated.has(dm[1])) {
+      const id = defIdAtLine.get(i);
+      if (id !== dm[1]) { lines[i] = `[^${id}]:` + line.slice(dm[0].length); renamedDefs++; }
+      continue;
+    }
+    if (inCode || dm) continue; // references inside note text stay as written
+    if (!line.includes('[^')) continue;
+
+    lines[i] = line.replace(refRe, (whole, label) => {
+      if (!repeated.has(label)) return whole;
+      const id = bindRef(label, i);
+      if (id !== label) reboundRefs++;
+      return `[^${id}]`;
+    });
+  }
+
+  return { body: lines.join('\n'), repeatedLabels, renamedDefs, reboundRefs };
+}
+
+/** One console line naming the repeated labels (capped so a 600-label book stays readable). */
+function describeRepeatedLabels(result, max = 20) {
+  const { repeatedLabels, renamedDefs, reboundRefs } = result;
+  const shown = repeatedLabels.slice(0, max).join(', ');
+  const more = repeatedLabels.length > max ? `, … (+${repeatedLabels.length - max} more)` : '';
+  return `${repeatedLabels.length} footnote label(s) defined more than once — ` +
+    `${renamedDefs} repeat definition(s) given unique ids, ${reboundRefs} reference(s) re-bound: ${shown}${more}`;
+}
+
 /**
  * Fold continued endnotes back into their definition. When a long note wraps across
  * a printed page break, the transcription emits the continuation as a separate plain
@@ -558,4 +660,7 @@ module.exports = {
   extractEndnotePages,
   stripPrintedNotesSection,
   applyEndnoteFormatting,
+  disambiguateRepeatedFootnoteLabels,
+  describeRepeatedLabels,
+  stripRepeatSuffix,
 };
